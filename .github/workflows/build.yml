@@ -1,0 +1,363 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create the app files
+        run: |
+          mkdir -p proj/app/src/main/java/com/example/netscan
+          cd proj
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "NetScan"
+          include ':app'
+          EOF
+
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > app/build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.netscan'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.netscan'
+                  minSdk 17
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application android:label="Network Scanner">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/netscan/MainActivity.java << 'EOF'
+          package com.example.netscan;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.net.DhcpInfo;
+          import android.net.wifi.WifiInfo;
+          import android.net.wifi.WifiManager;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ListView;
+          import android.widget.TextView;
+
+          import java.io.BufferedReader;
+          import java.io.FileReader;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+          import java.util.concurrent.Callable;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.Future;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends Activity {
+
+              TextView info;
+              Button scanBtn;
+              ListView listView;
+              ArrayAdapter<String> adapter;
+              List<String> lines = new ArrayList<String>();
+              volatile boolean scanning = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(20, 20, 20, 20);
+
+                  scanBtn = new Button(this);
+                  scanBtn.setText("Scan network");
+                  scanBtn.setTextSize(20);
+                  root.addView(scanBtn);
+
+                  info = new TextView(this);
+                  info.setTextSize(16);
+                  info.setPadding(10, 20, 10, 20);
+                  root.addView(info);
+
+                  listView = new ListView(this);
+                  adapter = new ArrayAdapter<String>(this,
+                          android.R.layout.simple_list_item_1, lines);
+                  listView.setAdapter(adapter);
+                  root.addView(listView, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  setContentView(root);
+
+                  scanBtn.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          startScan();
+                      }
+                  });
+
+                  startScan();
+              }
+
+              String ipToString(int ip) {
+                  return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "."
+                          + ((ip >> 16) & 0xff) + "." + ((ip >> 24) & 0xff);
+              }
+
+              void setInfo(final String s) {
+                  runOnUiThread(new Runnable() {
+                      public void run() {
+                          info.setText(s);
+                      }
+                  });
+              }
+
+              void startScan() {
+                  if (scanning) return;
+                  WifiManager wifi = (WifiManager) getSystemService(Context.WIFI_SERVICE);
+                  final DhcpInfo d = wifi.getDhcpInfo();
+                  if (!wifi.isWifiEnabled() || d == null || d.ipAddress == 0) {
+                      info.setText("Not connected to Wi-Fi. Connect first, then tap Scan.");
+                      return;
+                  }
+                  final String ownMac;
+                  WifiInfo wi = wifi.getConnectionInfo();
+                  ownMac = (wi != null && wi.getMacAddress() != null) ? wi.getMacAddress() : "unknown";
+
+                  scanning = true;
+                  scanBtn.setEnabled(false);
+                  lines.clear();
+                  adapter.notifyDataSetChanged();
+
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              doScan(d, ownMac);
+                          } catch (Exception e) {
+                              setInfo("Scan failed: " + e.getMessage());
+                          }
+                          runOnUiThread(new Runnable() {
+                              public void run() {
+                                  scanning = false;
+                                  scanBtn.setEnabled(true);
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              void poke(String host) {
+                  try {
+                      DatagramSocket s = new DatagramSocket();
+                      s.send(new DatagramPacket(new byte[]{0}, 1,
+                              InetAddress.getByName(host), 137));
+                      s.close();
+                  } catch (Exception e) {
+                  }
+                  try {
+                      InetAddress.getByName(host).isReachable(500);
+                  } catch (Exception e) {
+                  }
+              }
+
+              void doScan(DhcpInfo d, String ownMac) throws Exception {
+                  final String ownIp = ipToString(d.ipAddress);
+                  final String gw = ipToString(d.gateway);
+                  final String prefix = ownIp.substring(0, ownIp.lastIndexOf('.') + 1);
+
+                  setInfo("Scanning " + prefix + "1 to " + prefix + "254 ... please wait");
+
+                  ExecutorService pool = Executors.newFixedThreadPool(48);
+                  for (int i = 1; i <= 254; i++) {
+                      final String host = prefix + i;
+                      pool.execute(new Runnable() {
+                          public void run() {
+                              poke(host);
+                          }
+                      });
+                  }
+                  pool.shutdown();
+                  pool.awaitTermination(40, TimeUnit.SECONDS);
+                  Thread.sleep(500);
+
+                  final List<String[]> found = new ArrayList<String[]>();
+                  boolean haveOwn = false;
+                  BufferedReader br = null;
+                  try {
+                      br = new BufferedReader(new FileReader("/proc/net/arp"));
+                      String line = br.readLine();
+                      while ((line = br.readLine()) != null) {
+                          String[] p = line.trim().split("\\s+");
+                          if (p.length < 4) continue;
+                          String ip = p[0];
+                          String flags = p[2];
+                          String mac = p[3];
+                          if (!ip.startsWith(prefix)) continue;
+                          if (!flags.equals("0x2")) continue;
+                          if (mac.equals("00:00:00:00:00:00")) continue;
+                          found.add(new String[]{ip, mac, ""});
+                          if (ip.equals(ownIp)) haveOwn = true;
+                      }
+                  } finally {
+                      if (br != null) {
+                          try { br.close(); } catch (Exception e) {}
+                      }
+                  }
+                  if (!haveOwn) {
+                      found.add(new String[]{ownIp, ownMac, ""});
+                  }
+
+                  Collections.sort(found, new Comparator<String[]>() {
+                      public int compare(String[] a, String[] b) {
+                          return lastOctet(a[0]) - lastOctet(b[0]);
+                      }
+                  });
+
+                  setInfo("Found " + found.size() + " device(s). Looking up names ...");
+
+                  List<Callable<String>> tasks = new ArrayList<Callable<String>>();
+                  for (final String[] dev : found) {
+                      tasks.add(new Callable<String>() {
+                          public String call() {
+                              try {
+                                  String h = InetAddress.getByName(dev[0]).getCanonicalHostName();
+                                  if (h == null || h.equals(dev[0])) return "";
+                                  return h;
+                              } catch (Exception e) {
+                                  return "";
+                              }
+                          }
+                      });
+                  }
+                  ExecutorService namePool = Executors.newFixedThreadPool(16);
+                  List<Future<String>> results = namePool.invokeAll(tasks, 6, TimeUnit.SECONDS);
+                  namePool.shutdownNow();
+                  for (int i = 0; i < found.size(); i++) {
+                      Future<String> f = results.get(i);
+                      if (!f.isCancelled()) {
+                          try {
+                              found.get(i)[2] = f.get();
+                          } catch (Exception e) {
+                          }
+                      }
+                  }
+
+                  final List<String> out = new ArrayList<String>();
+                  for (String[] dev : found) {
+                      String label = "";
+                      if (dev[0].equals(ownIp)) label = "  (This tablet)";
+                      else if (dev[0].equals(gw)) label = "  (Router)";
+                      String second = "MAC: " + dev[1];
+                      if (isPrivateMac(dev[1])) second += "  [private MAC, probably a phone]";
+                      if (dev[2].length() > 0) second += "\nName: " + dev[2];
+                      out.add(dev[0] + label + "\n" + second);
+                  }
+                  final int count = found.size();
+                  runOnUiThread(new Runnable() {
+                      public void run() {
+                          lines.clear();
+                          lines.addAll(out);
+                          adapter.notifyDataSetChanged();
+                          info.setText("Found " + count + " device(s) on " + prefix + "0/24");
+                      }
+                  });
+              }
+
+              int lastOctet(String ip) {
+                  try {
+                      return Integer.parseInt(ip.substring(ip.lastIndexOf('.') + 1));
+                  } catch (Exception e) {
+                      return 0;
+                  }
+              }
+
+              boolean isPrivateMac(String mac) {
+                  try {
+                      int first = Integer.parseInt(mac.substring(0, 2), 16);
+                      return (first & 2) != 0;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug
+        working-directory: proj
+
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Network Scanner build ${{ github.run_number }}
+          files: proj/app/build/outputs/apk/debug/app-debug.apk
